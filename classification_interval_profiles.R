@@ -5,7 +5,7 @@ if (!file.exists("project_utils.R")) {
   stop("Run this script with the project folder as the working directory.")
 }
 source("project_utils.R")
-am_project_packages(c("readxl", "ggplot2", "kernlab", "ranger"))
+am_project_packages(c("readxl", "ggplot2", "kernlab", "ranger", "glmnet"))
 
 plot_output_dir <- "plots_classification_interval_profiles"
 if (!dir.exists(plot_output_dir)) dir.create(plot_output_dir, recursive = TRUE)
