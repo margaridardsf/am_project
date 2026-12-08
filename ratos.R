@@ -525,6 +525,7 @@ save_ggplot(factor_association_plot, "06_top_factor_associations.png", 12, 8)
 cat("\nTop proteins by marginal eta-squared for the three experimental factors (with available mouse sample size):\n")
 print(top_factor_effects, row.names = FALSE)
 
+robust_distance_plot <- NULL
 if (nrow(X) >= 3 && ncol(X) >= 2) {
   # Robust PCA screens the pooled mouse profiles for unusual score or residual distances.
   # Median/MAD scaling and skew-adjusted ROBPCA reduce sensitivity to scale and skew;
@@ -603,8 +604,6 @@ if (nrow(X) >= 3 && ncol(X) >= 2) {
     ggplot2::theme(panel.grid.minor = ggplot2::element_blank(),
                    plot.title = ggplot2::element_text(face = "bold"),
                    legend.position = "bottom")
-  save_ggplot(robust_distance_plot, "14_robust_pca_outlier_screen.png", 12, 8)
-
   pca_fit <- stats::prcomp(X, center = TRUE, scale. = TRUE)
   pca_variance <- pca_fit$sdev^2 / sum(pca_fit$sdev^2)
   pca_cumulative <- cumsum(pca_variance)
@@ -862,6 +861,11 @@ suffix_order_plot <- ggplot2::ggplot(
     plot.title = ggplot2::element_text(face = "bold")
   )
 save_ggplot(suffix_order_plot, "12_measurement_suffix_trend.png", 12, 14)
+
+if (!is.null(robust_distance_plot)) {
+  # Figure 13. Robust PCA screen of mouse-level protein profiles.
+  save_ggplot(robust_distance_plot, "13_robust_pca_outlier_screen.png", 12, 8)
+}
 
 cat("\nFinal-project analysis plan:\n")
 cat("1. Treat eight-class prediction as primary; compare it with genotype and behaviour-protocol prediction as secondary tasks.\n")
