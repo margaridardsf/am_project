@@ -863,102 +863,12 @@ suffix_order_plot <- ggplot2::ggplot(
   )
 save_ggplot(suffix_order_plot, "12_measurement_suffix_trend.png", 12, 14)
 
-# Figure 13. Compare two plausible ways of grouping the 15 suffixes into five sets of three.
-candidate_layout_diagnostics <- am_compare_candidate_spot_layouts(
-  dados, protein_names, mouse_metadata$MouseID,
-  bootstrap_strata = mouse_metadata$class,
-  bootstrap_reps = 5000L, seed = 20261208L
-)
-layout_summary_print <- candidate_layout_diagnostics$layout_summary
-layout_summary_print[c("median_monotonicity", "median_relative_within_group_MAD")] <- lapply(
-  layout_summary_print[c("median_monotonicity", "median_relative_within_group_MAD")],
-  round, 3
-)
-cat("\nCandidate workbook spot-order diagnostics (descriptive; not a verified map):\n")
-print(layout_summary_print, row.names = FALSE)
-bootstrap_summary_print <- candidate_layout_diagnostics$bootstrap_summary
-bootstrap_summary_print[c("mean_difference", "lower_95", "upper_95")] <- lapply(
-  bootstrap_summary_print[c("mean_difference", "lower_95", "upper_95")], round, 3
-)
-cat("\nPaired mouse-level advantages for five consecutive triplets (positive values favour triplets):\n")
-print(bootstrap_summary_print, row.names = FALSE)
-if (all(candidate_layout_diagnostics$bootstrap_summary$lower_95 > 0)) {
-  cat("Both empirical criteria consistently favour grouping suffixes 1-3, 4-6, ..., 13-15 into five consecutive triplets. This supports that candidate ordering but does not confirm the physical dilution labels or spot map.\n")
-} else {
-  cat("The two empirical criteria do not both consistently favour the consecutive-triplet grouping; retain the layout as unresolved.\n")
-}
-cat("Bootstrap intervals resample mice within the eight experimental classes, preserving the class composition. They describe diagnostic stability, not probabilities that either layout is correct.\n")
-
-layout_mouse_summary <- candidate_layout_diagnostics$mouse_summary
-layout_plot_data <- rbind(
-  data.frame(
-    MouseID = layout_mouse_summary$MouseID,
-    criterion = "Monotonicity (triplets minus blocks of five)",
-    advantage = layout_mouse_summary$monotonicity_advantage_triplets,
-    stringsAsFactors = FALSE
-  ),
-  data.frame(
-    MouseID = layout_mouse_summary$MouseID,
-    criterion = "Within-group spread (blocks of five minus triplets)",
-    advantage = layout_mouse_summary$spread_advantage_triplets,
-    stringsAsFactors = FALSE
-  )
-)
-layout_plot_data <- layout_plot_data[is.finite(layout_plot_data$advantage), , drop = FALSE]
-layout_plot_data$criterion <- factor(
-  layout_plot_data$criterion,
-  levels = c("Monotonicity (triplets minus blocks of five)",
-             "Within-group spread (blocks of five minus triplets)")
-)
-layout_bootstrap_plot <- candidate_layout_diagnostics$bootstrap_summary
-layout_bootstrap_plot$criterion <- factor(
-  c("Monotonicity (triplets minus blocks of five)",
-    "Within-group spread (blocks of five minus triplets)"),
-  levels = levels(layout_plot_data$criterion)
-)
-layout_order_plot <- ggplot2::ggplot(
-  layout_plot_data,
-  ggplot2::aes(x = advantage, y = 0)
-) +
-  ggplot2::geom_vline(xintercept = 0, colour = "#777777", linetype = "dashed") +
-  ggplot2::geom_point(
-    position = ggplot2::position_jitter(height = 0.08, width = 0,
-                                        seed = 20261208L),
-    colour = "#0072B2", alpha = 0.6, size = 1.8
-  ) +
-  ggplot2::geom_segment(
-    data = layout_bootstrap_plot,
-    ggplot2::aes(x = lower_95, xend = upper_95, y = 0.22, yend = 0.22),
-    inherit.aes = FALSE, colour = "#D55E00", linewidth = 1.1
-  ) +
-  ggplot2::geom_point(
-    data = layout_bootstrap_plot,
-    ggplot2::aes(x = mean_difference, y = 0.22),
-    inherit.aes = FALSE, colour = "#D55E00", shape = 18, size = 3.2
-  ) +
-  ggplot2::facet_wrap(~criterion, scales = "free_x", ncol = 1) +
-  ggplot2::scale_y_continuous(NULL, breaks = NULL, limits = c(-0.18, 0.34)) +
-  ggplot2::labs(
-    title = "Empirical comparison of candidate measurement orderings",
-    subtitle = "Each blue dot is one mouse; orange diamonds and lines show the mean difference and class-stratified mouse-bootstrap 95% interval.",
-    x = "Positive values favour five consecutive triplets (1-3, 4-6, ..., 13-15)",
-    caption = "The triplet grouping is an empirical sensitivity hypothesis, not a confirmed laboratory spot map."
-  ) +
-  ggplot2::theme_minimal(base_size = 10) +
-  ggplot2::theme(
-    panel.grid.minor = ggplot2::element_blank(),
-    panel.grid.major.y = ggplot2::element_blank(),
-    strip.text = ggplot2::element_text(face = "bold"),
-    plot.title = ggplot2::element_text(face = "bold")
-  )
-save_ggplot(layout_order_plot, "13_candidate_spot_order_diagnostic.png", 12, 7)
-
 cat("\nFinal-project analysis plan:\n")
 cat("1. Treat eight-class prediction as primary; compare it with genotype and behaviour-protocol prediction as secondary tasks.\n")
 cat("   The behaviour label records the experimental protocol, not whether a mouse successfully learnt.\n")
 cat("2. Keep one mouse profile per observation and group all data by mouse in every validation fold.\n")
 cat("3. Compare fold-specific missing-data strategies, direct protein profiles, PCA, and repeated-reading interval profiles.\n")
-cat("4. Ask the instructor whether a suffix-to-spot map exists; treat consecutive-triplet profiles as an empirically supported sensitivity analysis until confirmed.\n")
+cat("4. Treat the 15 readings as within-mouse assay measurements without assigning dilution or replicate labels to numeric suffixes.\n")
 cat(sprintf("With %d proteins and %d mice, standard LDA/QDA covariance estimates may be singular; compare PCA and regularised classifiers instead.\n",
             length(protein_names), nrow(mouse_metadata)))
 cat("\nSaved exploratory figures in:", normalizePath(plot_output_dir, winslash = "/"), "\n")
