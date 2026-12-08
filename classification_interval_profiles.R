@@ -35,6 +35,9 @@ central_intervals <- am_mouse_intervals(
 full_range_intervals <- am_mouse_intervals(
   raw_data, protein_names, mouse_metadata$MouseID, bounds = "minmax"
 )
+candidate_triplet_profiles <- am_candidate_triplet_profiles(
+  raw_data, protein_names, mouse_metadata$MouseID
+)
 
 make_interval_features <- function(interval_object, protein_names) {
   centre <- interval_object$centre
@@ -47,7 +50,8 @@ make_interval_features <- function(interval_object, protein_names) {
 feature_sets <- list(
   "15-reading mean" = mouse_means,
   "Central 80% reading interval" = make_interval_features(central_intervals, protein_names),
-  "Full observed reading range" = make_interval_features(full_range_intervals, protein_names)
+  "Full observed reading range" = make_interval_features(full_range_intervals, protein_names),
+  "Candidate five-position triplet means" = candidate_triplet_profiles
 )
 
 cat("INTERVAL-PROFILE CLASSIFICATION: MOUSE-GROUPED NESTED CROSS-VALIDATION\n")
@@ -56,7 +60,10 @@ cat("Each mouse contributes one feature profile; no mouse can be split across fo
 cat("The source RPPA study describes three technical replicates across five dilution levels for each mouse. The workbook has no explicit dilution/replicate columns, so the 15-reading mean and intervals combine assay readings across that structure.\n")
 cat("The source paper used a three-level mixed-effects model for protein group contrasts to account for mouse, dilution and replicate dependence; that analysis cannot be reconstructed from this workbook without the assay map and is not itself a classification model (Ahmed et al., 2015; doi:10.1371/journal.pone.0119491).\n")
 cat("The 10th–90th percentile bounds describe the central spread of available assay readings; min–max bounds are a sensitivity analysis. Neither is a confidence interval or estimate of biological within-mouse variability.\n")
-cat("Until the numeric suffixes are mapped to dilution levels and technical replicates, treat all comparisons in this script as sensitivity analyses of alternative mouse-level assay-profile summaries.\n")
+cat("The EDA compares two candidate suffix layouts using within-group spread and monotonicity. Consecutive groups of three are strongly favoured empirically, but no laboratory spot map confirms the suffix-to-dilution labels.\n")
+cat("As a sensitivity analysis, candidate suffixes 1-3, 4-6, ..., 13-15 are averaged separately to retain five ordered assay positions per protein. Do not interpret these as confirmed dilution levels.\n")
+cat("The candidate grouping was selected from a label-free EDA using all mice; its cross-validation scores are conditional on that data-dependent choice and should not be treated as prospective performance estimates.\n")
+cat("The 15-reading mean and interval summaries remain useful comparisons, but they combine the ordered assay response with technical replicate variation.\n")
 cat("For interval profiles, radius/sqrt(3) gives the Euclidean coordinate for the Wasserstein-2 distance between uniform distributions on intervals. Applying that geometry to these empirical assay-reading ranges is an explicit modelling assumption, not a property established by the data.\n")
 cat("The PIC iJRR scripts concern interval-valued regression, not classification. This analysis reuses centre/radius representation only; it does not transfer the regression model.\n")
 cat("All feature filtering and imputation use the training fold only. Proteins with >5% missing mouse profiles are removed within that fold; remaining gaps use training-fold medians without class labels.\n")
@@ -107,7 +114,7 @@ metric_columns <- grep("^(mean|sd)_", names(model_summary_print), value = TRUE)
 model_summary_print[metric_columns] <- lapply(model_summary_print[metric_columns], round, 3)
 cat("\nGrouped nested-CV results by feature representation:\n")
 print(model_summary_print, row.names = FALSE)
-cat("\nThe mean-profile baseline and interval models use the same mice and grouped folds.\n")
+cat("\nThe mean-profile baseline, interval summaries and candidate five-position profiles use the same mice and grouped folds.\n")
 cat("Scores are internal estimates; differences should be read cautiously because only 72 mice are available.\n")
 cat("Selecting the highest-scoring representation or classifier after comparing outer-CV summaries is exploratory and may be optimistic; there is no external test cohort.\n")
 cat("Reference balanced accuracy is 1/8 for the eight-class task and 1/2 for each binary task.\n")
@@ -154,7 +161,7 @@ paired_summary <- paired_summary[order(paired_summary$target,
 paired_summary_print <- paired_summary
 paired_columns <- grep("^(mean|sd)_delta_", names(paired_summary_print), value = TRUE)
 paired_summary_print[paired_columns] <- lapply(paired_summary_print[paired_columns], round, 3)
-cat("\nPaired change versus the 15-reading mean (interval minus mean; same held-out mice):\n")
+cat("\nPaired change versus the 15-reading mean (alternative profile summary minus mean; same held-out mice):\n")
 print(paired_summary_print, row.names = FALSE)
 cat("These repeat-level differences describe sensitivity to representation; their SDs are not confidence intervals.\n")
 
@@ -194,18 +201,20 @@ performance_plot <- ggplot2::ggplot(
   ggplot2::scale_colour_manual(values = c(
     "15-reading mean" = "#009E73",
     "Central 80% reading interval" = "#0072B2",
-    "Full observed reading range" = "#D55E00"
+    "Full observed reading range" = "#D55E00",
+    "Candidate five-position triplet means" = "#CC79A7"
   )) +
   ggplot2::scale_shape_manual(values = c(
     "15-reading mean" = 16,
     "Central 80% reading interval" = 17,
-    "Full observed reading range" = 15
+    "Full observed reading range" = 15,
+    "Candidate five-position triplet means" = 18
   )) +
   ggplot2::scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2),
                               expand = ggplot2::expansion(mult = c(0, 0.02))) +
   ggplot2::labs(
-    title = "Sensitivity to alternative 15-reading assay-profile summaries",
-    subtitle = "Interval summaries describe assay-reading spread; error bars show SD across grouped-CV runs",
+    title = "Sensitivity to alternative mouse-level assay-profile representations",
+    subtitle = "Candidate five-position means use an empirically favoured, unconfirmed suffix grouping; error bars show SD across grouped-CV runs",
     x = NULL, y = "Performance", colour = "Assay-profile summary",
     shape = "Assay-profile summary"
   ) +
@@ -277,10 +286,11 @@ for (target_name in targets) {
 
 cat("\nInterval meaning and limitations:\n")
 cat("- The original RPPA study describes each mouse's 15 readings as three technical replicates across a five-point dilution series; they are not 15 independent mice.\n")
-cat("- The workbook does not label dilution level or technical replicate separately. The numeric suffix order is suggestive, but its exact mapping has not been verified.\n")
+cat("- The workbook does not label dilution level or technical replicate separately. Empirical diagnostics favour five consecutive triplets, but the exact mapping and physical dilution labels remain unverified.\n")
+cat("- Candidate triplet means preserve five ordered positions if suffixes 1-3, 4-6, ..., 13-15 are technical replicate groups; treat this as a sensitivity analysis, not a confirmed assay reconstruction.\n")
 cat("- A 10th–90th percentile interval summarises central assay-reading spread; min–max is sensitive to extremes and is included only as a sensitivity comparison.\n")
 cat("- Both interval definitions combine dilution response and technical-replicate variation; neither measures biological uncertainty.\n")
 cat("- The centre/radius representation with radius divided by sqrt(3) corresponds to a uniform-within-interval Wasserstein distance; it is a modelling assumption, not an empirically verified distribution.\n")
 cat("- The original PIC interval joint robust regression is a regression method and is not used as a classifier.\n")
-cat("- Ask the instructor to confirm the suffix-to-dilution/replicate mapping and whether to model those components separately before treating interval models as a primary result.\n")
+cat("- Ask the instructor whether a suffix-to-spot map exists and whether the five ordered positions should be modelled as a dilution response before treating candidate-triplet results as primary.\n")
 cat("Saved interval-classification figures in:", normalizePath(plot_output_dir, winslash = "/"), "\n")
