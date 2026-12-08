@@ -35,10 +35,6 @@ central_intervals <- am_mouse_intervals(
 full_range_intervals <- am_mouse_intervals(
   raw_data, protein_names, mouse_metadata$MouseID, bounds = "minmax"
 )
-candidate_triplet_profiles <- am_candidate_triplet_profiles(
-  raw_data, protein_names, mouse_metadata$MouseID
-)
-
 make_interval_features <- function(interval_object, protein_names) {
   centre <- interval_object$centre
   radius <- interval_object$radius / sqrt(3)
@@ -50,8 +46,7 @@ make_interval_features <- function(interval_object, protein_names) {
 feature_sets <- list(
   "15-reading mean" = mouse_means,
   "Central 80% reading interval" = make_interval_features(central_intervals, protein_names),
-  "Full observed reading range" = make_interval_features(full_range_intervals, protein_names),
-  "Candidate five-position triplet means" = candidate_triplet_profiles
+  "Full observed reading range" = make_interval_features(full_range_intervals, protein_names)
 )
 
 cat("INTERVAL-PROFILE CLASSIFICATION: MOUSE-GROUPED NESTED CROSS-VALIDATION\n")
@@ -60,15 +55,16 @@ cat("Each mouse contributes one feature profile; no mouse can be split across fo
 cat("The source RPPA study describes three technical replicates across five dilution levels for each mouse. The workbook has no explicit dilution/replicate columns, so the 15-reading mean and intervals combine assay readings across that structure.\n")
 cat("The source paper used a three-level mixed-effects model for protein group contrasts to account for mouse, dilution and replicate dependence; that analysis cannot be reconstructed from this workbook without the assay map and is not itself a classification model (Ahmed et al., 2015; doi:10.1371/journal.pone.0119491).\n")
 cat("The 10th–90th percentile bounds describe the central spread of available assay readings; min–max bounds are a sensitivity analysis. Neither is a confidence interval or estimate of biological within-mouse variability.\n")
-cat("The EDA compares two candidate suffix layouts using within-group spread and monotonicity. Consecutive groups of three are strongly favoured empirically, but no laboratory spot map confirms the suffix-to-dilution labels.\n")
-cat("As a sensitivity analysis, candidate suffixes 1-3, 4-6, ..., 13-15 are averaged separately to retain five ordered assay positions per protein. Do not interpret these as confirmed dilution levels.\n")
-cat("The candidate grouping was selected from a label-free EDA using all mice; its cross-validation scores are conditional on that data-dependent choice and should not be treated as prospective performance estimates.\n")
+cat("The EDA compares two candidate suffix layouts using within-group spread and monotonicity. The empirically preferred grouping uses all mice and has no confirming assay map, so it remains descriptive and is excluded from predictive cross-validation.\n")
 cat("The 15-reading mean and interval summaries remain useful comparisons, but they combine the ordered assay response with technical replicate variation.\n")
 cat("For interval profiles, radius/sqrt(3) gives the Euclidean coordinate for the Wasserstein-2 distance between uniform distributions on intervals. Applying that geometry to these empirical assay-reading ranges is an explicit modelling assumption, not a property established by the data.\n")
 cat("The PIC iJRR scripts concern interval-valued regression, not classification. This analysis reuses centre/radius representation only; it does not transfer the regression model.\n")
 cat("All feature filtering and imputation use the training fold only. Proteins with >5% missing mouse profiles are removed within that fold; remaining gaps use training-fold medians without class labels.\n")
 cat("The behaviour target is the experimental protocol label; it does not indicate whether a mouse actually learnt.\n")
-cat("Models: RBF SVM, class-weighted Random Forest, regularised logistic regression and distance-weighted kNN.\n")
+cat("Models: RBF SVM, Random Forest, regularised logistic regression and distance-weighted kNN; inverse-frequency weights are estimated from each training fold.\n")
+cat("Logistic penalty strength is searched as a fraction (1, 0.1, 0.01) of a glmnet lambda path fitted within each training fold; the path is reused across fractions for efficiency.\n")
+cat("Class imbalance is mild (7-10 mice per eight-class group; 34-38 for the binary factors), so no synthetic oversampling is used.\n")
+cat("R-squared is not defined for these nominal targets; PCA explained variance is a different quantity. We report accuracy, balanced accuracy, macro-F1 and per-class precision, recall and F1. F-beta beyond F1 would require a pre-specified asymmetric precision-recall cost.\n")
 cat("Eight-class logistic fits are exploratory because inner training folds contain fewer than eight mice per class.\n")
 cat("The same class-stratified mouse folds are reused across targets, models and feature summaries for paired comparisons.\n\n")
 
@@ -114,9 +110,9 @@ metric_columns <- grep("^(mean|sd)_", names(model_summary_print), value = TRUE)
 model_summary_print[metric_columns] <- lapply(model_summary_print[metric_columns], round, 3)
 cat("\nGrouped nested-CV results by feature representation:\n")
 print(model_summary_print, row.names = FALSE)
-cat("\nThe mean-profile baseline, interval summaries and candidate five-position profiles use the same mice and grouped folds.\n")
+cat("\nThe mean-profile baseline and both interval summaries use the same mice and grouped folds.\n")
 cat("Scores are internal estimates; differences should be read cautiously because only 72 mice are available.\n")
-cat("Selecting the highest-scoring representation or classifier after comparing outer-CV summaries is exploratory and may be optimistic; there is no external test cohort.\n")
+cat("Outer-CV summaries by fixed candidate representation and classifier are descriptive comparisons. The full pipeline-selection procedure is evaluated separately, with its pipeline selected using inner CV within each outer training set.\n")
 cat("Reference balanced accuracy is 1/8 for the eight-class task and 1/2 for each binary task.\n")
 for (target_name in targets) {
   target_counts <- table(mouse_metadata[[target_name]])
@@ -201,20 +197,18 @@ performance_plot <- ggplot2::ggplot(
   ggplot2::scale_colour_manual(values = c(
     "15-reading mean" = "#009E73",
     "Central 80% reading interval" = "#0072B2",
-    "Full observed reading range" = "#D55E00",
-    "Candidate five-position triplet means" = "#CC79A7"
+    "Full observed reading range" = "#D55E00"
   )) +
   ggplot2::scale_shape_manual(values = c(
     "15-reading mean" = 16,
     "Central 80% reading interval" = 17,
-    "Full observed reading range" = 15,
-    "Candidate five-position triplet means" = 18
+    "Full observed reading range" = 15
   )) +
   ggplot2::scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2),
                               expand = ggplot2::expansion(mult = c(0, 0.02))) +
   ggplot2::labs(
     title = "Sensitivity to alternative mouse-level assay-profile representations",
-    subtitle = "Candidate five-position means use an empirically favoured, unconfirmed suffix grouping; error bars show SD across grouped-CV runs",
+    subtitle = "Mean, central 80% interval and full-range summaries; error bars show SD across grouped-CV runs",
     x = NULL, y = "Performance", colour = "Assay-profile summary",
     shape = "Assay-profile summary"
   ) +
@@ -228,16 +222,30 @@ performance_plot <- ggplot2::ggplot(
   )
 save_ggplot(performance_plot, "01_mean_vs_interval_performance.png", 14, 9)
 
-all_predictions <- do.call(rbind, lapply(analysis_results, `[[`, "predictions"))
 for (target_name in targets) {
-  target_summary <- model_summary[model_summary$target == target_name, , drop = FALSE]
-  selected <- target_summary[order(-target_summary$mean_macro_f1,
-                                   -target_summary$mean_balanced_accuracy), ][1, ]
-  selected_predictions <- all_predictions[
-    all_predictions$target == target_name &
-      all_predictions$representation == selected$representation &
-      all_predictions$classifier == selected$classifier, , drop = FALSE
-  ]
+  selection <- am_nested_selection_results(
+    analysis_results, target_name, levels(mouse_metadata[[target_name]])
+  )
+  selected_predictions <- selection$predictions
+  summary_print <- selection$summary
+  summary_columns <- grep("^(mean|sd)_", names(summary_print), value = TRUE)
+  summary_print[summary_columns] <- lapply(summary_print[summary_columns], round, 3)
+  cat(sprintf("\nNested pipeline-selection performance for %s (outer-CV estimate of the full inner-selection procedure):\n",
+              target_display[[target_name]]))
+  print(summary_print, row.names = FALSE)
+  classwise <- selection$classwise_summary
+  classwise_print <- data.frame(
+    Class = classwise$class,
+    Mice_per_repeat = classwise$support,
+    Precision_mean_SD = sprintf("%.3f ± %.3f", classwise$mean_precision, classwise$sd_precision),
+    Recall_mean_SD = sprintf("%.3f ± %.3f", classwise$mean_recall, classwise$sd_recall),
+    F1_mean_SD = sprintf("%.3f ± %.3f", classwise$mean_f1, classwise$sd_f1),
+    check.names = FALSE
+  )
+  cat("Per-class precision, recall and F1 (mean ± SD across complete repeats; SD is not a confidence interval):\n")
+  print(classwise_print, row.names = FALSE)
+  cat("Pipelines selected using inner CV across outer folds (selection frequency, not a ranking of outer-test performance):\n")
+  print(selection$configuration_counts, row.names = FALSE)
   levels_target <- levels(mouse_metadata[[target_name]])
   confusion <- table(
     Observed = factor(selected_predictions$observed, levels = levels_target),
@@ -259,13 +267,12 @@ for (target_name in targets) {
                        colour = "#202020", lineheight = 0.9) +
     ggplot2::scale_fill_gradient(low = "#F7FBFF", high = "#2166AC", limits = c(0, 1),
                                  breaks = seq(0, 1, 0.25), labels = scales::percent) +
+    ggplot2::scale_y_discrete(limits = rev(levels_target)) +
     ggplot2::coord_equal() +
     ggplot2::labs(
       title = paste("Out-of-fold assay-profile confusion matrix:",
                     target_display[[target_name]]),
-      subtitle = paste0("Selected after comparison: ", selected$representation,
-                        " / ", selected$classifier,
-                        "\nCounts and row percentages pool repeated out-of-fold predictions; descriptive only"),
+      subtitle = "Inner-CV-selected pipeline; one held-out prediction per mouse per repeat",
       x = "Predicted class", y = "Observed class", fill = "Within-class\nproportion"
     ) +
     ggplot2::theme_minimal(base_size = if (target_name == "class") 9 else 11) +
@@ -277,11 +284,7 @@ for (target_name in targets) {
   save_ggplot(confusion_plot, paste0("02_confusion_", target_name, ".png"),
               if (target_name == "class") 10 else if (target_name == "Behavior") 9 else 7,
               if (target_name == "class") 8 else 6)
-  cat(sprintf("\nHighest mean macro-F1 configuration for %s: %s with %s; macro-F1 %.3f ± %.3f; balanced accuracy %.3f ± %.3f.\n",
-              target_name, selected$representation, selected$classifier,
-              selected$mean_macro_f1, selected$sd_macro_f1,
-              selected$mean_balanced_accuracy, selected$sd_balanced_accuracy))
-  cat("This configuration was selected after comparison, so its pooled confusion matrix is descriptive rather than an independent test estimate.\n")
+  cat("The confusion matrix describes out-of-fold predictions from the full inner-selected procedure, not one fixed representation-classifier configuration.\n")
 }
 
 cat("\nInterval meaning and limitations:\n")

@@ -36,7 +36,10 @@ cat("No class labels, behaviour labels, treatment labels or mouse IDs are predic
 cat("Each validation fold holds out whole mouse profiles; preprocessing and tuning are refitted within training folds.\n")
 cat("The same class-stratified mouse folds are reused across targets so their scores are paired on the same held-out mice.\n")
 cat("Comparison: all predictors with training-fold median imputation versus removal of proteins with >5% missing mouse averages; direct profiles versus PCA retaining 90% of training variance.\n")
-cat("Classifiers: RBF SVM, class-weighted Random Forest and ridge/elastic-net/lasso-regularised logistic regression.\n")
+cat("Classifiers: RBF SVM, Random Forest and ridge/elastic-net/lasso-regularised logistic regression, all using inverse-frequency weights estimated from the training fold.\n")
+cat("Logistic penalty strength is searched as a fraction (1, 0.1, 0.01) of a glmnet lambda path fitted within each training fold; the path is reused across fractions for efficiency.\n")
+cat("Class imbalance is mild (7-10 mice per eight-class group; 34-38 for the binary factors), so no synthetic oversampling is used.\n")
+cat("R-squared is not defined for these nominal targets; PCA explained variance is a different quantity. We report accuracy, balanced accuracy, macro-F1 and per-class precision, recall and F1. F-beta beyond F1 would require a pre-specified asymmetric precision-recall cost.\n")
 cat("The eight-class logistic model is an exploratory comparator: inner training folds contain fewer than eight mice per class, so its estimates may be unstable.\n")
 cat("The behaviour target is the experimental protocol label; it does not indicate whether a mouse actually learnt.\n\n")
 
@@ -92,9 +95,9 @@ model_summary_print[metric_columns] <- lapply(model_summary_print[metric_columns
 cat("\nRepeated outer-fold performance (mean and SD across complete grouped-CV repeats):\n")
 print(model_summary_print, row.names = FALSE)
 cat("\nThe eight-class task is primary; genotype and behaviour-protocol tasks are secondary factor-wise comparisons.\n")
-cat("Balanced accuracy and macro-F1 weight classes equally; accuracy is included for context.\n")
+cat("Balanced accuracy (the macro-average of class recall) and macro-F1 give equal importance to every class; accuracy is reported for context. Per-class precision, recall and F1 are also reported below.\n")
 cat("The reported SD measures variation across repeated partitions, not a formal confidence interval.\n")
-cat("Selecting the highest-scoring configuration after comparing outer-CV summaries is exploratory and may be optimistic; there is no external test cohort.\n")
+cat("Outer-CV summaries by fixed candidate pipeline are descriptive comparisons. The full pipeline-selection procedure is evaluated separately, with its pipeline selected using inner CV within each outer training set.\n")
 cat("Reference balanced-accuracy levels are 1/8 for the eight-class task and 1/2 for each binary task.\n")
 for (target_name in targets) {
   target_counts <- table(mouse_metadata[[target_name]])
@@ -148,7 +151,7 @@ performance_plot <- ggplot2::ggplot(
                               expand = ggplot2::expansion(mult = c(0, 0.02))) +
   ggplot2::labs(
     title = "Mouse-level classification performance",
-    subtitle = "Mouse-level means; error bars show SD across five nested grouped-CV runs",
+    subtitle = "Mouse-level means; error bars show SD across five grouped-CV runs; use nested selection below for pipeline-level performance",
     x = NULL, y = "Performance", colour = "Missing-data strategy", shape = "Predictor representation"
   ) +
   ggplot2::theme_minimal(base_size = 10) +
@@ -162,17 +165,30 @@ performance_plot <- ggplot2::ggplot(
   )
   save_ggplot(performance_plot, "01_model_performance_comparison.png", 17, 9)
 
-all_predictions <- do.call(rbind, lapply(analysis_results, `[[`, "predictions"))
 for (target_name in targets) {
-  target_summary <- model_summary[model_summary$target == target_name, , drop = FALSE]
-  selected <- target_summary[order(-target_summary$mean_macro_f1,
-                                   -target_summary$mean_balanced_accuracy), ][1, ]
-  selected_predictions <- all_predictions[
-    all_predictions$target == target_name &
-      all_predictions$missing_strategy == selected$missing_strategy &
-      all_predictions$representation == selected$representation &
-      all_predictions$classifier == selected$classifier, , drop = FALSE
-  ]
+  selection <- am_nested_selection_results(
+    analysis_results, target_name, levels(mouse_metadata[[target_name]])
+  )
+  selected_predictions <- selection$predictions
+  summary_print <- selection$summary
+  summary_print[grep("^(mean|sd)_", names(summary_print), value = TRUE)] <-
+    lapply(summary_print[grep("^(mean|sd)_", names(summary_print), value = TRUE)], round, 3)
+  cat(sprintf("\nNested pipeline-selection performance for %s (outer-CV estimate of the full inner-selection procedure):\n",
+              target_display[[target_name]]))
+  print(summary_print, row.names = FALSE)
+  classwise <- selection$classwise_summary
+  classwise_print <- data.frame(
+    Class = classwise$class,
+    Mice_per_repeat = classwise$support,
+    Precision_mean_SD = sprintf("%.3f ± %.3f", classwise$mean_precision, classwise$sd_precision),
+    Recall_mean_SD = sprintf("%.3f ± %.3f", classwise$mean_recall, classwise$sd_recall),
+    F1_mean_SD = sprintf("%.3f ± %.3f", classwise$mean_f1, classwise$sd_f1),
+    check.names = FALSE
+  )
+  cat("Per-class precision, recall and F1 (mean ± SD across complete repeats; SD is not a confidence interval):\n")
+  print(classwise_print, row.names = FALSE)
+  cat("Pipelines selected using inner CV across outer folds (selection frequency, not a ranking of outer-test performance):\n")
+  print(selection$configuration_counts, row.names = FALSE)
   levels_target <- levels(mouse_metadata[[target_name]])
   confusion <- table(
     Observed = factor(selected_predictions$observed, levels = levels_target),
@@ -193,13 +209,12 @@ for (target_name in targets) {
                        colour = "#202020", lineheight = 0.9) +
     ggplot2::scale_fill_gradient(low = "#F7FBFF", high = "#2166AC", limits = c(0, 1),
                                  breaks = seq(0, 1, 0.25), labels = scales::percent) +
+    ggplot2::scale_y_discrete(limits = rev(levels_target)) +
     ggplot2::coord_equal() +
     ggplot2::labs(
       title = paste("Out-of-fold confusion matrix:",
                     target_display[[target_name]]),
-      subtitle = paste0("Selected after comparison: ", selected$missing_strategy,
-                        " / ", selected$representation, " / ", selected$classifier,
-                        "\nCounts and row percentages pool repeated out-of-fold predictions; descriptive only"),
+      subtitle = "Inner-CV-selected pipeline; one held-out prediction per mouse per repeat",
       x = "Predicted class", y = "Observed class", fill = "Within-class\nproportion"
     ) +
     ggplot2::theme_minimal(base_size = if (target_name == "class") 9 else 11) +
@@ -211,15 +226,11 @@ for (target_name in targets) {
   save_ggplot(confusion_plot, paste0("02_confusion_", target_name, ".png"),
               if (target_name == "class") 10 else 7,
               if (target_name == "class") 8 else 6)
-  cat(sprintf("\nHighest mean macro-F1 configuration for %s (descriptive model selection): %s, %s, %s; macro-F1 %.3f ± %.3f; balanced accuracy %.3f ± %.3f.\n",
-              target_display[[target_name]], selected$missing_strategy, selected$representation,
-              selected$classifier, selected$mean_macro_f1, selected$sd_macro_f1,
-              selected$mean_balanced_accuracy, selected$sd_balanced_accuracy))
-  cat("Its confusion matrix pools one out-of-fold prediction per mouse per repeat; choosing the configuration after comparison makes this matrix descriptive, not an independent test estimate.\n")
+  cat("The confusion matrix describes out-of-fold predictions from the full inner-selected procedure, not one fixed classifier configuration.\n")
 }
 
 selected_parameters <- do.call(rbind, lapply(analysis_results, `[[`, "tuning"))
-cat("\nMost frequently selected hyperparameter settings (by outer fold):\n")
+cat("\nMost frequently selected hyperparameter settings within each candidate pipeline (by outer fold):\n")
 parameter_counts <- as.data.frame(table(
   selected_parameters$target, selected_parameters$missing_strategy,
   selected_parameters$representation, selected_parameters$classifier,

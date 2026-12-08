@@ -5,7 +5,7 @@ if (!file.exists("project_utils.R")) {
   stop("Run this script with the project folder as the working directory.")
 }
 source("project_utils.R")
-am_project_packages(c("readxl", "ggplot2", "corrplot"))
+am_project_packages(c("readxl", "ggplot2", "corrplot", "rrcov"))
 
 plot_output_dir <- "plots_ratos"
 if (!dir.exists(plot_output_dir)) dir.create(plot_output_dir, recursive = TRUE)
@@ -163,6 +163,8 @@ suffix_order_diagnostics <- do.call(rbind, lapply(protein_names, function(p) {
   )
 }))
 
+# Compute a one-factor effect-size summary; it describes marginal association,
+# not an adjusted factorial effect or a causal contribution.
 eta_squared <- function(x, group) {
   keep <- !is.na(x) & !is.na(group)
   x <- x[keep]
@@ -177,6 +179,7 @@ eta_squared <- function(x, group) {
 }
 factor_effects <- data.frame(
   protein = protein_names,
+  mice_with_observed_average = colSums(is.finite(mouse_means)),
   genotype_eta2 = vapply(protein_names, function(p) eta_squared(mouse_means[, p], mouse_metadata$Genotype), numeric(1)),
   treatment_eta2 = vapply(protein_names, function(p) eta_squared(mouse_means[, p], mouse_metadata$Treatment), numeric(1)),
   behavior_eta2 = vapply(protein_names, function(p) eta_squared(mouse_means[, p], mouse_metadata$Behavior), numeric(1)),
@@ -262,7 +265,8 @@ eta_summary <- data.frame(
 )
 eta_summary$median_eta2 <- round(eta_summary$median_eta2, 3)
 print(eta_summary, row.names = FALSE)
-cat("These marginal effect sizes describe association with each factor; they are not classifier accuracy or adjusted causal effects.\n")
+cat("These are separate, unadjusted one-factor associations; they do not adjust for the other design factors, test interactions or establish causal effects.\n")
+cat("The available mouse count can differ by protein; the top-association table reports its sample size explicitly.\n")
 cat("They use per-mouse arithmetic averages across the 15 workbook assay readings; interpretation is provisional until the dilution and replicate mapping is confirmed.\n")
 
 cat(sprintf("\nSlide-ready summary: %d mice, %d proteins, %d classes; %d-%d measurements per mouse; %.2f%% of protein readings are missing.\n",
@@ -477,7 +481,8 @@ top_factor_indices <- order(max_factor_eta2, decreasing = TRUE)[
   seq_len(min(10, nrow(factor_effects_for_plot)))
 ]
 top_factor_effects <- factor_effects_for_plot[top_factor_indices,
-                                              c("protein", factor_eta_columns), drop = FALSE]
+                                              c("protein", "mice_with_observed_average",
+                                                factor_eta_columns), drop = FALSE]
 rownames(top_factor_effects) <- NULL
 top_factor_eta_matrix <- as.matrix(top_factor_effects[, factor_eta_columns, drop = FALSE])
 top_factor_eta_matrix[!is.finite(top_factor_eta_matrix)] <- NA_real_
@@ -502,11 +507,11 @@ factor_association_plot <- ggplot2::ggplot(
   ggplot2::scale_colour_manual(values = c(Genotype = "#0072B2", Treatment = "#D55E00",
                                           Behaviour = "#009E73")) +
   ggplot2::scale_shape_manual(values = c(Genotype = 16, Treatment = 17, Behaviour = 15)) +
-  ggplot2::scale_x_continuous(limits = c(0, axis_max_eta2),
-                              breaks = seq(0, axis_max_eta2, by = 0.1),
-                              expand = ggplot2::expansion(mult = c(0, 0.01))) +
+  ggplot2::scale_x_continuous(breaks = seq(0, axis_max_eta2, by = 0.1),
+                              expand = ggplot2::expansion(mult = c(0, 0))) +
+  ggplot2::coord_cartesian(xlim = c(-0.02, axis_max_eta2 + 0.02), expand = FALSE) +
   ggplot2::labs(title = "Top protein associations by experimental factor",
-                subtitle = "Top 10 by maximum marginal eta-squared; per-mouse assay-reading means; descriptive associations",
+                subtitle = "Top 10 by maximum marginal eta-squared; per-mouse means; unadjusted",
                 x = expression("Marginal " * eta^2), y = NULL,
                 colour = NULL, shape = NULL) +
   ggplot2::guides(colour = ggplot2::guide_legend(nrow = 1, byrow = TRUE),
@@ -517,10 +522,89 @@ factor_association_plot <- ggplot2::ggplot(
                  panel.grid.minor = ggplot2::element_blank(),
                  panel.grid.major.y = ggplot2::element_blank())
 save_ggplot(factor_association_plot, "06_top_factor_associations.png", 12, 8)
-cat("\nTop proteins by marginal eta-squared for the three experimental factors:\n")
+cat("\nTop proteins by marginal eta-squared for the three experimental factors (with available mouse sample size):\n")
 print(top_factor_effects, row.names = FALSE)
 
 if (nrow(X) >= 3 && ncol(X) >= 2) {
+  # Robust PCA screens the pooled mouse profiles for unusual score or residual distances.
+  # Median/MAD scaling and skew-adjusted ROBPCA reduce sensitivity to scale and skew;
+  # flags are diagnostic only because genuine experimental groups can be far from the pool.
+  robust_centre <- apply(X, 2, stats::median)
+  robust_scale <- apply(X, 2, stats::mad, constant = 1.4826)
+  unusable_robust_scale <- !is.finite(robust_scale) | robust_scale <= 0
+  if (any(unusable_robust_scale)) {
+    fallback_scale <- apply(X, 2, stats::sd)
+    robust_scale[unusable_robust_scale] <- fallback_scale[unusable_robust_scale]
+  }
+  if (any(!is.finite(robust_scale) | robust_scale <= 0)) {
+    stop("Robust PCA requires positive finite scales for every retained protein.")
+  }
+  robust_scaled_X <- sweep(sweep(as.matrix(X), 2, robust_centre, "-"),
+                           2, robust_scale, "/")
+  robust_pca_fit <- local({
+    previous_option <- options(mc_doScale_quiet = TRUE)
+    on.exit(options(previous_option), add = TRUE)
+    set.seed(20261117L)
+    rrcov::PcaHubert(
+      robust_scaled_X, k = 0, kmax = min(10L, nrow(X) - 2L),
+      alpha = 0.75, mcd = FALSE, skew = TRUE
+    )
+  })
+  robust_flags <- !robust_pca_fit@flag
+  robust_distances <- data.frame(
+    MouseID = rownames(X),
+    class = mouse_metadata$class[match(rownames(X), mouse_metadata$MouseID)],
+    score_distance = as.numeric(robust_pca_fit@sd),
+    orthogonal_distance = as.numeric(robust_pca_fit@od),
+    potential_outlier = robust_flags,
+    stringsAsFactors = FALSE
+  )
+  robust_outlier_table <- robust_distances[robust_flags, , drop = FALSE]
+  cat(sprintf("\nRobust outlier screen (skew-adjusted ROBPCA; automatically estimated rank %d): %d of %d mouse profiles flagged for review.\n",
+              robust_pca_fit@k, sum(robust_flags), nrow(X)))
+  if (nrow(robust_outlier_table)) {
+    robust_outlier_table$score_distance <- round(robust_outlier_table$score_distance, 2)
+    robust_outlier_table$orthogonal_distance <- round(robust_outlier_table$orthogonal_distance, 2)
+    print(robust_outlier_table, row.names = FALSE)
+  } else {
+    cat("No profiles exceeded the robust distance cut-offs.\n")
+  }
+  cat(sprintf("Robust score-distance and orthogonal-distance cut-offs: %.2f and %.2f. This pooled screen is descriptive; all mice remain in every analysis.\n",
+              robust_pca_fit@cutoff.sd, robust_pca_fit@cutoff.od))
+
+  robust_distance_plot <- ggplot2::ggplot(
+    robust_distances,
+    ggplot2::aes(x = score_distance, y = orthogonal_distance,
+                 colour = class, shape = potential_outlier)
+  ) +
+    ggplot2::geom_vline(xintercept = robust_pca_fit@cutoff.sd,
+                        colour = "grey45", linetype = "dashed", linewidth = 0.5) +
+    ggplot2::geom_hline(yintercept = robust_pca_fit@cutoff.od,
+                        colour = "grey45", linetype = "dashed", linewidth = 0.5) +
+    ggplot2::geom_point(size = 2.8, alpha = 0.9) +
+    ggplot2::geom_text(
+      data = robust_outlier_table,
+      ggplot2::aes(label = MouseID), colour = "#202020",
+      hjust = -0.15, vjust = -0.6, show.legend = FALSE, size = 3.2
+    ) +
+    ggplot2::scale_x_continuous(expand = ggplot2::expansion(mult = c(0.02, 0.12))) +
+    ggplot2::scale_y_log10() +
+    ggplot2::scale_colour_manual(values = class_colors) +
+    ggplot2::scale_shape_manual(values = c(`FALSE` = 16, `TRUE` = 8),
+                                labels = c(`FALSE` = "Within cut-offs",
+                                           `TRUE` = "Flagged for review")) +
+    ggplot2::labs(
+      title = "Robust PCA screen of mouse-level protein profiles",
+      subtitle = "Dashed lines mark robust cut-offs; flags are for review only; the y-axis is logarithmic",
+      x = "Robust score distance", y = "Orthogonal distance (log scale)",
+      colour = "Experimental class", shape = "Screen result"
+    ) +
+    ggplot2::theme_minimal(base_size = 10) +
+    ggplot2::theme(panel.grid.minor = ggplot2::element_blank(),
+                   plot.title = ggplot2::element_text(face = "bold"),
+                   legend.position = "bottom")
+  save_ggplot(robust_distance_plot, "14_robust_pca_outlier_screen.png", 12, 8)
+
   pca_fit <- stats::prcomp(X, center = TRUE, scale. = TRUE)
   pca_variance <- pca_fit$sdev^2 / sum(pca_fit$sdev^2)
   pca_cumulative <- cumsum(pca_variance)

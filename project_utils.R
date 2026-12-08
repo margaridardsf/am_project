@@ -14,7 +14,9 @@ am_project_packages <- function(packages, install_missing = TRUE) {
 
   missing <- packages[!vapply(packages, requireNamespace, logical(1), quietly = TRUE)]
   if (length(missing) && install_missing) {
-    install.packages(missing, lib = user_library, repos = "https://cloud.r-project.org")
+    package_type <- if (.Platform$OS.type == "windows") "binary" else getOption("pkgType")
+    install.packages(missing, lib = user_library, repos = "https://cloud.r-project.org",
+                     type = package_type)
   }
   still_missing <- packages[!vapply(packages, requireNamespace, logical(1), quietly = TRUE)]
   if (length(still_missing)) {
@@ -464,6 +466,7 @@ am_standardise_interval_fold <- function(x_train, x_test) {
     centre_mean <- mean(x_train[, centre_name])
     centre_sd <- stats::sd(x_train[, centre_name])
     if (!is.finite(centre_sd) || centre_sd <= 1e-12) centre_sd <- 1
+    # Apply one training-fold scale to each centre/radius pair to preserve its interval geometry.
     x_train[, centre_name] <- (x_train[, centre_name] - centre_mean) / centre_sd
     x_test[, centre_name] <- (x_test[, centre_name] - centre_mean) / centre_sd
     x_train[, radius_name] <- x_train[, radius_name] / centre_sd
@@ -480,23 +483,153 @@ am_standardise_interval_fold <- function(x_train, x_test) {
   list(x_train = x_train, x_test = x_test)
 }
 
-am_classification_metrics <- function(observed, predicted, class_levels = levels(factor(observed))) {
+am_classification_metrics <- function(observed, predicted,
+                                      class_levels = levels(factor(observed))) {
   observed <- factor(as.character(observed), levels = class_levels)
   predicted <- factor(as.character(predicted), levels = class_levels)
   confusion <- table(Observed = observed, Predicted = predicted)
   recall <- diag(confusion) / pmax(rowSums(confusion), 1)
   precision <- diag(confusion) / pmax(colSums(confusion), 1)
   f1 <- ifelse(recall + precision == 0, 0, 2 * recall * precision / (recall + precision))
-  c(accuracy = sum(diag(confusion)) / sum(confusion),
-    balanced_accuracy = mean(recall), macro_f1 = mean(f1))
+  metrics <- c(accuracy = sum(diag(confusion)) / sum(confusion),
+               balanced_accuracy = mean(recall), macro_f1 = mean(f1))
+  metrics
 }
 
-am_classifier_grid <- function(method, number_of_classes = NULL) {
-  logistic_lambdas <- if (!is.null(number_of_classes) && number_of_classes > 2L) {
-    c(1, 10, 100)
-  } else {
-    c(0.1, 1, 10)
-  }
+# Report precision, recall and F1 separately for each class so that the macro
+# summaries cannot hide a class that the fitted procedure predicts poorly.
+am_classification_metrics_by_class <- function(observed, predicted,
+                                               class_levels = levels(factor(observed))) {
+  observed <- factor(as.character(observed), levels = class_levels)
+  predicted <- factor(as.character(predicted), levels = class_levels)
+  confusion <- table(Observed = observed, Predicted = predicted)
+  true_positive <- diag(confusion)
+  recall <- true_positive / pmax(rowSums(confusion), 1)
+  precision <- true_positive / pmax(colSums(confusion), 1)
+  f1 <- ifelse(precision + recall == 0, 0,
+               2 * precision * recall / (precision + recall))
+  data.frame(class = class_levels, precision = as.numeric(precision),
+             recall = as.numeric(recall), f1 = as.numeric(f1),
+             support = as.integer(rowSums(confusion)),
+             stringsAsFactors = FALSE)
+}
+
+# Select the complete modelling pipeline using inner-fold scores only, then
+# collect its untouched outer-fold predictions to estimate that selection procedure.
+am_nested_selection_results <- function(results, target_name, class_levels) {
+  relevant <- Filter(function(result) {
+    nrow(result$tuning) && any(result$tuning$target == target_name)
+  }, results)
+  if (!length(relevant)) stop("No fitted configurations found for target: ", target_name)
+
+  tuning <- do.call(rbind, lapply(relevant, function(result) {
+    result$tuning[result$tuning$target == target_name, , drop = FALSE]
+  }))
+  predictions <- do.call(rbind, lapply(relevant, function(result) {
+    result$predictions[result$predictions$target == target_name, , drop = FALSE]
+  }))
+  split_keys <- unique(tuning[, c("repeat_id", "fold"), drop = FALSE])
+  selected_rows <- lapply(seq_len(nrow(split_keys)), function(index) {
+    repeat_id <- split_keys$repeat_id[index]
+    fold <- split_keys$fold[index]
+    candidate_rows <- tuning[tuning$repeat_id == repeat_id & tuning$fold == fold,
+                             , drop = FALSE]
+    configuration_key <- paste(candidate_rows$missing_strategy,
+                               candidate_rows$representation,
+                               candidate_rows$classifier, sep = "\r")
+    if (anyDuplicated(configuration_key)) {
+      stop("A modelling configuration occurs more than once in an outer fold.")
+    }
+    candidate_rows <- candidate_rows[order(
+      -candidate_rows$inner_macro_f1,
+      -candidate_rows$inner_balanced_accuracy,
+      candidate_rows$classifier,
+      candidate_rows$missing_strategy,
+      candidate_rows$representation
+    ), , drop = FALSE]
+    selected <- candidate_rows[1, , drop = FALSE]
+    held_out <- predictions[
+      predictions$repeat_id == repeat_id & predictions$fold == fold &
+        predictions$missing_strategy == selected$missing_strategy &
+        predictions$representation == selected$representation &
+        predictions$classifier == selected$classifier, , drop = FALSE
+    ]
+    if (!nrow(held_out) || anyDuplicated(held_out$MouseID)) {
+      stop("The selected outer-fold predictions are missing or duplicated.")
+    }
+    held_out$selected_parameters <- selected$selected_parameters
+    held_out$inner_macro_f1 <- selected$inner_macro_f1
+    held_out$inner_balanced_accuracy <- selected$inner_balanced_accuracy
+    held_out$selected_configuration <- paste(
+      selected$missing_strategy, selected$representation,
+      selected$classifier, sep = " | "
+    )
+    held_out
+  })
+  selected_predictions <- do.call(rbind, selected_rows)
+  rownames(selected_predictions) <- NULL
+
+  repeated <- split(selected_predictions, selected_predictions$repeat_id)
+  repeat_metrics <- do.call(rbind, lapply(repeated, function(rows) {
+    if (anyDuplicated(rows$MouseID)) {
+      stop("A mouse received more than one selected out-of-fold prediction in a repeat.")
+    }
+    metrics <- am_classification_metrics(rows$observed, rows$predicted,
+                                         class_levels = class_levels)
+    data.frame(repeat_id = rows$repeat_id[1], t(metrics),
+               row.names = NULL, check.names = FALSE)
+  }))
+  classwise_repeats <- do.call(rbind, lapply(repeated, function(rows) {
+    result <- am_classification_metrics_by_class(
+      rows$observed, rows$predicted, class_levels = class_levels
+    )
+    result$repeat_id <- rows$repeat_id[1]
+    result
+  }))
+  classwise_summary <- do.call(rbind, lapply(split(classwise_repeats,
+                                                   classwise_repeats$class), function(rows) {
+    data.frame(class = rows$class[1], support = rows$support[1],
+               mean_precision = mean(rows$precision), sd_precision = stats::sd(rows$precision),
+               mean_recall = mean(rows$recall), sd_recall = stats::sd(rows$recall),
+               mean_f1 = mean(rows$f1), sd_f1 = stats::sd(rows$f1),
+               stringsAsFactors = FALSE)
+  }))
+  rownames(classwise_summary) <- NULL
+  summary <- data.frame(
+    target = target_name, repeats = nrow(repeat_metrics),
+    mean_accuracy = mean(repeat_metrics$accuracy),
+    sd_accuracy = stats::sd(repeat_metrics$accuracy),
+    mean_balanced_accuracy = mean(repeat_metrics$balanced_accuracy),
+    sd_balanced_accuracy = stats::sd(repeat_metrics$balanced_accuracy),
+    mean_macro_f1 = mean(repeat_metrics$macro_f1),
+    sd_macro_f1 = stats::sd(repeat_metrics$macro_f1),
+    stringsAsFactors = FALSE
+  )
+  selected_fold_configurations <- unique(selected_predictions[
+    , c("repeat_id", "fold", "selected_configuration"), drop = FALSE
+  ])
+  configuration_counts <- as.data.frame(
+    table(selected_fold_configurations$selected_configuration),
+    stringsAsFactors = FALSE
+  )
+  names(configuration_counts) <- c("configuration", "outer_fold_count")
+  configuration_counts <- configuration_counts[configuration_counts$outer_fold_count > 0L,
+                                               , drop = FALSE]
+  configuration_counts <- configuration_counts[
+    order(-configuration_counts$outer_fold_count, configuration_counts$configuration),
+    , drop = FALSE
+  ]
+
+  list(predictions = selected_predictions,
+       repeat_metrics = repeat_metrics,
+       summary = summary,
+       classwise_repeats = classwise_repeats,
+       classwise_summary = classwise_summary,
+       configuration_counts = configuration_counts)
+}
+
+am_classifier_grid <- function(method) {
+  lambda_fractions <- c(1, 0.1, 0.01)
   switch(method,
     SVM = expand.grid(C = c(0.5, 4), sigma_multiplier = c(0.5, 2),
                       KEEP.OUT.ATTRS = FALSE, stringsAsFactors = FALSE),
@@ -504,18 +637,21 @@ am_classifier_grid <- function(method, number_of_classes = NULL) {
                                min_node_size = c(2L, 5L),
                                KEEP.OUT.ATTRS = FALSE, stringsAsFactors = FALSE),
     RegularisedLogistic = expand.grid(alpha = c(0, 0.5, 1),
-                                      lambda = logistic_lambdas,
+                                      lambda_fraction = lambda_fractions,
                                       KEEP.OUT.ATTRS = FALSE, stringsAsFactors = FALSE),
     kNN = data.frame(k = c(3L, 5L, 7L)),
     stop("Unknown classifier: ", method)
   )
 }
 
-am_fit_predict <- function(x_train, x_test, y_train, method, parameters, seed = 1L) {
+am_fit_predict <- function(x_train, x_test, y_train, method, parameters, seed = 1L,
+                           glmnet_cache = NULL) {
   y_train <- droplevels(factor(y_train))
   if (nlevels(y_train) < 2L) stop("A training fold contains fewer than two classes.")
   set.seed(seed)
   if (method %in% c("SVM", "RegularisedLogistic", "kNN")) {
+    # Refit scaling on training data; after PCA this gives retained scores unit variance (whitening).
+    # Tree-based Random Forest uses scale-invariant splits and does not need this step.
     has_interval_features <- !is.null(colnames(x_train)) &&
       any(grepl("^C__", colnames(x_train))) && any(grepl("^R__", colnames(x_train)))
     scaled <- if (has_interval_features && method %in% c("SVM", "kNN")) {
@@ -537,10 +673,11 @@ am_fit_predict <- function(x_train, x_test, y_train, method, parameters, seed = 
       x = x_train, y = y_train, type = "C-svc",
       kernel = kernlab::rbfdot(sigma = base_sigma * parameters$sigma_multiplier),
       C = parameters$C, scaled = FALSE,
-      class.weights = as.numeric(class_weights) |> stats::setNames(names(class_weights))
+      class.weights = as.numeric(class_weights) |> stats::setNames(names(class_counts)),
+      prob.model = FALSE
     )
-    return(list(predicted = as.character(kernlab::predict(fit, x_test)),
-                number_components = ncol(x_train)))
+    predicted <- as.character(kernlab::predict(fit, x_test))
+    return(list(predicted = predicted, number_components = ncol(x_train)))
   }
 
   if (method == "RandomForest") {
@@ -555,46 +692,59 @@ am_fit_predict <- function(x_train, x_test, y_train, method, parameters, seed = 
     fit <- ranger::ranger(
       x = as.data.frame(x_train), y = y_train, num.trees = 300L,
       mtry = min(mtry, ncol(x_train)), min.node.size = parameters$min_node_size,
-      classification = TRUE, class.weights = class_weights,
+      classification = TRUE, probability = FALSE, class.weights = class_weights,
       importance = "none", seed = seed, num.threads = 1L
     )
-    return(list(predicted = as.character(stats::predict(fit, data = as.data.frame(x_test))$predictions),
+    predictions <- stats::predict(fit, data = as.data.frame(x_test))$predictions
+    return(list(predicted = as.character(predictions),
                 number_components = ncol(x_train)))
   }
 
   if (method == "RegularisedLogistic") {
+    class_counts <- table(y_train)
+    observation_weights <- length(y_train) / (nlevels(y_train) * class_counts[as.character(y_train)])
     if (nlevels(y_train) == 2L) {
-      numeric_target <- as.integer(y_train == levels(y_train)[2])
-      class_counts <- table(y_train)
-      observation_weights <- length(y_train) / (nlevels(y_train) * class_counts[as.character(y_train)])
-      fit <- glmnet::glmnet(
-        x = x_train, y = numeric_target, family = "binomial", alpha = parameters$alpha,
-        lambda = parameters$lambda, weights = as.numeric(observation_weights),
-        standardize = FALSE
-      )
-      probabilities <- as.numeric(stats::predict(fit, newx = x_test, s = parameters$lambda,
-                                                  type = "response"))
-      predicted <- ifelse(probabilities >= 0.5, levels(y_train)[2], levels(y_train)[1])
+      glmnet_target <- as.integer(y_train == levels(y_train)[2])
+      family <- "binomial"
     } else {
-      class_counts <- table(y_train)
-      observation_weights <- length(y_train) / (nlevels(y_train) * class_counts[as.character(y_train)])
-      # The fold-level small-class warning is reported once in each analysis script.
-      fit <- withCallingHandlers(
-        glmnet::glmnet(
-          x = x_train, y = y_train, family = "multinomial", alpha = parameters$alpha,
-          lambda = parameters$lambda, weights = as.numeric(observation_weights),
-          standardize = FALSE
-        ),
-        warning = function(warning) {
+      glmnet_target <- y_train
+      family <- "multinomial"
+    }
+    if (is.null(glmnet_cache)) glmnet_cache <- new.env(parent = emptyenv())
+    cache_key <- paste(family, parameters$alpha, sep = "_")
+    if (exists(cache_key, envir = glmnet_cache, inherits = FALSE)) {
+      fit <- get(cache_key, envir = glmnet_cache, inherits = FALSE)
+    } else {
+      # Stop at the weakest penalty assessed by the grid to avoid an unused, poorly converged tail.
+      fit_call <- function() glmnet::glmnet(
+        x = x_train, y = glmnet_target, family = family, alpha = parameters$alpha,
+        weights = as.numeric(observation_weights), standardize = FALSE,
+        nlambda = 100L, lambda.min.ratio = 0.01
+      )
+      if (family == "multinomial") {
+        # The warning concerns low class counts in these folds; the path remains fit on training data only.
+        fit <- withCallingHandlers(fit_call(), warning = function(warning) {
           if (grepl("class has fewer than 8", conditionMessage(warning), fixed = TRUE)) {
             invokeRestart("muffleWarning")
           }
-        }
-      )
-      predicted <- as.character(stats::predict(fit, newx = x_test, s = parameters$lambda,
+        })
+      } else {
+        fit <- fit_call()
+      }
+      assign(cache_key, fit, envir = glmnet_cache)
+    }
+    # Express penalty strength relative to the training-fold path so each fold uses a comparable search.
+    lambda_value <- max(fit$lambda) * parameters$lambda_fraction
+    if (family == "binomial") {
+      probabilities <- as.numeric(stats::predict(fit, newx = x_test, s = lambda_value,
+                                                  type = "response"))
+      predicted <- ifelse(probabilities >= 0.5, levels(y_train)[2], levels(y_train)[1])
+    } else {
+      predicted <- as.character(stats::predict(fit, newx = x_test, s = lambda_value,
                                                 type = "class"))
     }
-    return(list(predicted = as.character(predicted), number_components = ncol(x_train)))
+    return(list(predicted = as.character(predicted),
+                number_components = ncol(x_train)))
   }
 
   if (method == "kNN") {
@@ -604,7 +754,8 @@ am_fit_predict <- function(x_train, x_test, y_train, method, parameters, seed = 
     class_levels <- levels(y_train)
     class_counts <- table(y_train)
     class_weights <- length(y_train) / (nlevels(y_train) * class_counts)
-    predicted <- vapply(test_rows, function(row) {
+    predicted <- vapply(seq_along(test_rows), function(test_index) {
+      row <- test_rows[test_index]
       distance <- distances[row, training_rows]
       neighbours <- order(distance)[seq_len(min(parameters$k, length(distance)))]
       neighbour_classes <- as.character(y_train[neighbours])
@@ -647,7 +798,7 @@ am_run_nested_group_cv <- function(x, metadata, target_name,
     stop("Classification data must contain one profile per unique mouse.")
   }
 
-  candidate_grid <- am_classifier_grid(method, nlevels(target))
+  candidate_grid <- am_classifier_grid(method)
   prediction_results <- list()
   tuning_results <- list()
   error_count <- 0L
@@ -675,6 +826,9 @@ am_run_nested_group_cv <- function(x, metadata, target_name,
           missing_strategy = missing_strategy, representation = representation
         )
       })
+      inner_glmnet_caches <- lapply(seq_along(inner), function(inner_fold) {
+        new.env(parent = emptyenv())
+      })
       candidate_scores <- rep(-Inf, nrow(candidate_grid))
       candidate_balanced <- rep(-Inf, nrow(candidate_grid))
 
@@ -694,7 +848,8 @@ am_run_nested_group_cv <- function(x, metadata, target_name,
               inner_prepared[[inner_fold]]$x_test,
               train_target[inner_train], method,
               candidate, seed + repeat_id * 10000L + fold_id * 100L +
-                inner_fold
+                inner_fold,
+              glmnet_cache = inner_glmnet_caches[[inner_fold]]
             )
             if (length(fitted$predicted) != length(inner_valid) ||
                 anyNA(fitted$predicted) ||
@@ -757,7 +912,7 @@ am_run_nested_group_cv <- function(x, metadata, target_name,
              repeat_id, ", fold ", fold_id, "): ", conditionMessage(error))
       })
       result_index <- result_index + 1L
-      prediction_results[[result_index]] <- data.frame(
+      prediction_row <- data.frame(
         target = target_name, missing_strategy = missing_strategy,
         representation = representation, classifier = method,
         repeat_id = repeat_id, fold = fold_id,
@@ -767,6 +922,7 @@ am_run_nested_group_cv <- function(x, metadata, target_name,
         components = fitted$prepared$number_components,
         stringsAsFactors = FALSE
       )
+      prediction_results[[result_index]] <- prediction_row
       tuning_index <- tuning_index + 1L
       tuning_results[[tuning_index]] <- data.frame(
         target = target_name, missing_strategy = missing_strategy,
