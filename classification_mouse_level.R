@@ -5,7 +5,7 @@ if (!file.exists("project_utils.R")) {
   stop("Run this script with the project folder as the working directory.")
 }
 source("project_utils.R")
-am_project_packages(c("readxl", "ggplot2", "kernlab", "ranger", "glmnet"))
+am_project_packages(c("readxl", "ggplot2", "kernlab", "ranger", "glmnet", "klaR", "MASS"))
 
 plot_output_dir <- "plots_classification_mouse_level"
 if (!dir.exists(plot_output_dir)) dir.create(plot_output_dir, recursive = TRUE)
@@ -36,8 +36,12 @@ cat("No class labels, behaviour labels, treatment labels or mouse IDs are predic
 cat("Each validation fold holds out whole mouse profiles; preprocessing and tuning are refitted within training folds.\n")
 cat("The same class-stratified mouse folds are reused across targets so their scores are paired on the same held-out mice.\n")
 cat("Comparison: all predictors with training-fold median imputation versus removal of proteins with >5% missing mouse averages; direct profiles versus PCA retaining 90% of training variance.\n")
-cat("Classifiers: RBF SVM, Random Forest and ridge/elastic-net/lasso-regularised logistic regression, all using inverse-frequency weights estimated from the training fold.\n")
-cat("Logistic penalty strength is searched as a fraction (1, 0.1, 0.01) of a glmnet lambda path fitted within each training fold; the path is reused across fractions for efficiency.\n")
+cat("In the 90%-PCA branch, scale-sensitive learners standardise retained component scores using training-fold standard deviations (whitening); PCA-LDA leaves its own component scores unwhitened. All scaling is fitted on training mice only.\n")
+cat("Classifiers: RBF SVM, Random Forest, ridge/elastic-net/lasso-regularised logistic regression, PCA-LDA and covariance-shrinkage LDA. The first three use inverse-frequency weights estimated from the training fold.\n")
+cat("PCA-LDA standardises proteins and fits PCA within each training fold, tunes 80%, 90%, 95%, 98% and 100% variance retention, then caps the retained rank one below the pooled within-class degrees of freedom to avoid a saturated covariance estimate. PCA scores are not whitened.\n")
+cat("Shrinkage-LDA uses Friedman regularised discriminant analysis with lambda fixed at 1 (a common pooled covariance) and tunes positive gamma values that shrink it towards a spherical covariance. Both discriminant models use equal class priors, so larger training classes do not automatically receive greater prior weight; this is a modelling choice, not a direct optimiser of macro-F1.\n")
+cat("Following the lecturer's caution, LDA results are exploratory: correlated proteins can make covariance estimates ill-conditioned and fitted boundaries unstable, particularly with few mice relative to p. Correlation alone does not establish optimistic performance; grouped nested CV limits leakage and model-selection optimism, but small-sample uncertainty remains and there is no external validation.\n")
+cat("The SVM and Random Forest grids cover broader log-scale settings; logistic alpha spans ridge, elastic net and lasso. The glmnet lambda path remains at the standard 1% minimum because p is at least n, and five fractions (1, 0.3, 0.1, 0.03, 0.01) are compared inside training folds.\n")
 cat("Class imbalance is mild (7-10 mice per eight-class group; 34-38 for the binary factors), so no synthetic oversampling is used.\n")
 cat("R-squared is not defined for these nominal targets; PCA explained variance is a different quantity. We report accuracy, balanced accuracy, macro-F1 and per-class precision, recall and F1. F-beta beyond F1 would require a pre-specified asymmetric precision-recall cost.\n")
 cat("The eight-class logistic model is an exploratory comparator: inner training folds contain fewer than eight mice per class, so its estimates may be unstable.\n")
@@ -49,10 +53,13 @@ target_display <- c(class = "Eight-class label", Genotype = "Genotype",
 missing_strategies <- c("retain", "remove_sparse")
 representations <- c("raw", "pca90")
 classifiers_by_target <- list(
-  class = c("SVM", "RandomForest", "RegularisedLogistic"),
-  Genotype = c("SVM", "RandomForest", "RegularisedLogistic"),
-  Behavior = c("SVM", "RandomForest", "RegularisedLogistic")
+  class = c("SVM", "RandomForest", "RegularisedLogistic", "PCA-LDA", "Shrinkage-LDA"),
+  Genotype = c("SVM", "RandomForest", "RegularisedLogistic", "PCA-LDA", "Shrinkage-LDA"),
+  Behavior = c("SVM", "RandomForest", "RegularisedLogistic", "PCA-LDA", "Shrinkage-LDA")
 )
+representations_for <- function(classifier) {
+  if (classifier %in% c("PCA-LDA", "Shrinkage-LDA")) "raw" else representations
+}
 repeats <- suppressWarnings(as.integer(Sys.getenv("AM_PROJECT_CV_REPEATS", "5")))
 if (is.na(repeats) || repeats < 1L) stop("AM_PROJECT_CV_REPEATS must be a positive integer.")
 outer_folds <- 5L
@@ -61,14 +68,16 @@ analysis_results <- list()
 result_index <- 0L
 analysis_start <- proc.time()[["elapsed"]]
 total_analyses <- sum(vapply(targets, function(target_name) {
-  length(missing_strategies) * length(representations) *
-    length(classifiers_by_target[[target_name]])
+  length(missing_strategies) * sum(vapply(
+    classifiers_by_target[[target_name]],
+    function(classifier) length(representations_for(classifier)), numeric(1)
+  ))
 }, numeric(1)))
 
 for (target_name in targets) {
   for (missing_strategy in missing_strategies) {
-    for (representation in representations) {
-      for (classifier in classifiers_by_target[[target_name]]) {
+    for (classifier in classifiers_by_target[[target_name]]) {
+      for (representation in representations_for(classifier)) {
         result_index <- result_index + 1L
         cat(sprintf("[%02d/%02d] %s | %s | %s | %s\n",
                     result_index, total_analyses, target_name,
@@ -129,9 +138,12 @@ performance_long$target_plot <- factor(
   unname(target_display[performance_long$target]),
   levels = unname(target_display[targets])
 )
+classifier_order <- c("SVM", "RandomForest", "RegularisedLogistic", "PCA-LDA", "Shrinkage-LDA")
+performance_long$classifier_plot <- factor(performance_long$classifier,
+                                           levels = classifier_order)
 performance_plot <- ggplot2::ggplot(
   performance_long,
-  ggplot2::aes(x = classifier, y = mean, colour = missing_strategy,
+  ggplot2::aes(x = classifier_plot, y = mean, colour = missing_strategy,
                shape = representation, group = interaction(missing_strategy, representation))
 ) +
   ggplot2::geom_point(position = ggplot2::position_dodge(width = 0.55), size = 2.7) +
@@ -145,20 +157,25 @@ performance_plot <- ggplot2::ggplot(
     labels = c(retain = "All predictors, median imputation",
                remove_sparse = "Remove predictors >5% missing")
   ) +
+  ggplot2::scale_x_discrete(labels = c(
+    SVM = "RBF SVM", RandomForest = "Random forest",
+    RegularisedLogistic = "Regularised logistic", `PCA-LDA` = "PCA-LDA",
+    `Shrinkage-LDA` = "Shrinkage LDA"
+  )) +
   ggplot2::scale_shape_manual(values = c(raw = 16, pca90 = 17),
                               labels = c(raw = "Protein profiles", pca90 = "PCA (90%)")) +
   ggplot2::scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2),
                               expand = ggplot2::expansion(mult = c(0, 0.02))) +
   ggplot2::labs(
     title = "Mouse-level classification performance",
-    subtitle = "Mouse-level means; error bars show SD across five grouped-CV runs; use nested selection below for pipeline-level performance",
+    subtitle = sprintf("Mouse-level means; error bars show SD across %d grouped-CV runs; use nested selection below for pipeline-level performance", repeats),
     x = NULL, y = "Performance", colour = "Missing-data strategy", shape = "Predictor representation"
   ) +
   ggplot2::theme_minimal(base_size = 10) +
   ggplot2::theme(
     panel.grid.minor = ggplot2::element_blank(),
     panel.grid.major.x = ggplot2::element_blank(),
-    axis.text.x = ggplot2::element_text(angle = 30, hjust = 1),
+    axis.text.x = ggplot2::element_text(angle = 30, hjust = 1, size = 8),
     legend.position = "bottom",
     legend.box = "vertical",
     plot.title = ggplot2::element_text(face = "bold")
@@ -243,6 +260,34 @@ parameter_counts <- parameter_counts[order(parameter_counts$target,
                                            parameter_counts$classifier,
                                            -parameter_counts$fold_count), , drop = FALSE]
 print(utils::head(parameter_counts, 20), row.names = FALSE)
+
+lda_tuning <- selected_parameters[
+  selected_parameters$classifier %in% c("PCA-LDA", "Shrinkage-LDA"), , drop = FALSE
+]
+lda_parameter_counts <- as.data.frame(table(
+  lda_tuning$target, lda_tuning$classifier, lda_tuning$selected_parameters
+), stringsAsFactors = FALSE)
+names(lda_parameter_counts) <- c("target", "classifier", "parameters", "outer_fold_count")
+lda_parameter_counts <- lda_parameter_counts[lda_parameter_counts$outer_fold_count > 0L,
+                                             , drop = FALSE]
+cat("\nSelected PCA-retention and covariance-shrinkage settings across outer folds (choices made by inner CV):\n")
+print(lda_parameter_counts, row.names = FALSE)
+
+pca_lda_tuning <- lda_tuning[lda_tuning$classifier == "PCA-LDA", , drop = FALSE]
+pca_lda_groups <- interaction(pca_lda_tuning$target,
+                              pca_lda_tuning$missing_strategy, drop = TRUE)
+pca_lda_component_summary <- do.call(rbind, lapply(split(pca_lda_tuning,
+                                                        pca_lda_groups), function(rows) {
+  data.frame(
+    target = rows$target[1], missing_strategy = rows$missing_strategy[1],
+    mean_components = mean(rows$components),
+    component_range = paste(range(rows$components), collapse = "-"),
+    mean_training_variance_retained = mean(rows$variance_retained),
+    stringsAsFactors = FALSE
+  )
+}))
+cat("PCA-LDA components and variance actually retained across outer training folds (descriptive):\n")
+print(pca_lda_component_summary, row.names = FALSE)
 
 cat("\nNo separate holdout cohort is available. Treat these grouped nested-CV results as internal estimates for a small dataset, and report their variability and class-wise errors.\n")
 cat("Saved classification figures in:", normalizePath(plot_output_dir, winslash = "/"), "\n")

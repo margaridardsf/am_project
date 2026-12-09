@@ -431,17 +431,28 @@ am_nested_selection_results <- function(results, target_name, class_levels) {
 }
 
 am_classifier_grid <- function(method) {
-  lambda_fractions <- c(1, 0.1, 0.01)
+  # Compact grids limit noisy inner-CV selection with only 72 mice while spanning plausible scales.
+  lambda_fractions <- c(1, 0.3, 0.1, 0.03, 0.01)
   switch(method,
-    SVM = expand.grid(C = c(0.5, 4), sigma_multiplier = c(0.5, 2),
+    # Tune SVM margin strength and bandwidth multiplicatively around a training-fold estimate.
+    SVM = expand.grid(C = c(0.125, 0.5, 2, 8, 32),
+                      sigma_multiplier = c(0.25, 1, 4),
                       KEEP.OUT.ATTRS = FALSE, stringsAsFactors = FALSE),
-    RandomForest = expand.grid(mtry_rule = c("sqrt", "third"),
-                               min_node_size = c(2L, 5L),
+    # Scale the candidate feature count with p and include both fine and smoother terminal nodes.
+    RandomForest = expand.grid(mtry_rule = c("sqrt", "sixth", "third"),
+                               min_node_size = c(1L, 3L, 7L),
                                KEEP.OUT.ATTRS = FALSE, stringsAsFactors = FALSE),
+    # Alpha spans ridge, elastic net and lasso; geometric fractions cover the usable glmnet path.
     RegularisedLogistic = expand.grid(alpha = c(0, 0.5, 1),
                                       lambda_fraction = lambda_fractions,
                                       KEEP.OUT.ATTRS = FALSE, stringsAsFactors = FALSE),
-    kNN = data.frame(k = c(3L, 5L, 7L)),
+    # Odd neighbourhood sizes keep the search local and avoid a large, noisy grid for small n.
+    kNN = data.frame(k = c(1L, 3L, 5L, 7L, 9L, 11L)),
+    # Select PCA dimension by retained training variance; rank is capped at estimable within-class df.
+    `PCA-LDA` = data.frame(retained_variance = c(0.80, 0.90, 0.95, 0.98, 1.00)),
+    # Positive gamma avoids singular pooled covariance; gamma=1 is the spherical limiting case.
+    `Shrinkage-LDA` = data.frame(gamma = c(0.001, 0.003, 0.01, 0.03,
+                                           0.10, 0.30, 1.00)),
     stop("Unknown classifier: ", method)
   )
 }
@@ -451,8 +462,10 @@ am_fit_predict <- function(x_train, x_test, y_train, method, parameters, seed = 
   y_train <- droplevels(factor(y_train))
   if (nlevels(y_train) < 2L) stop("A training fold contains fewer than two classes.")
   set.seed(seed)
-  if (method %in% c("SVM", "RegularisedLogistic", "kNN")) {
-    # Refit scaling on training data; after PCA this gives retained scores unit variance (whitening).
+  if (method %in% c("SVM", "RegularisedLogistic", "kNN",
+                    "PCA-LDA", "Shrinkage-LDA")) {
+    # Estimate centring and scaling from training mice only; this also standardises external PCA scores for scale-sensitive classifiers.
+    # PCA-LDA computes its own training-fold scores and leaves those scores unwhitened.
     # Tree-based Random Forest uses scale-invariant splits and does not need this step.
     has_interval_features <- !is.null(colnames(x_train)) &&
       any(grepl("^C__", colnames(x_train))) && any(grepl("^R__", colnames(x_train)))
@@ -466,9 +479,15 @@ am_fit_predict <- function(x_train, x_test, y_train, method, parameters, seed = 
   }
 
   if (method == "SVM") {
-    sigma_estimates <- kernlab::sigest(x_train, frac = 1)
-    base_sigma <- as.numeric(sigma_estimates[2])
-    if (!is.finite(base_sigma) || base_sigma <= 0) base_sigma <- 1 / ncol(x_train)
+    if (is.null(glmnet_cache)) glmnet_cache <- new.env(parent = emptyenv())
+    if (exists("svm_base_sigma", envir = glmnet_cache, inherits = FALSE)) {
+      base_sigma <- get("svm_base_sigma", envir = glmnet_cache, inherits = FALSE)
+    } else {
+      sigma_estimates <- kernlab::sigest(x_train, frac = 1)
+      base_sigma <- as.numeric(sigma_estimates[2])
+      if (!is.finite(base_sigma) || base_sigma <= 0) base_sigma <- 1 / ncol(x_train)
+      assign("svm_base_sigma", base_sigma, envir = glmnet_cache)
+    }
     class_counts <- table(y_train)
     class_weights <- length(y_train) / (nlevels(y_train) * class_counts)
     fit <- kernlab::ksvm(
@@ -485,6 +504,8 @@ am_fit_predict <- function(x_train, x_test, y_train, method, parameters, seed = 
   if (method == "RandomForest") {
     mtry <- if (parameters$mtry_rule == "sqrt") {
       max(1L, floor(sqrt(ncol(x_train))))
+    } else if (parameters$mtry_rule == "sixth") {
+      max(1L, floor(ncol(x_train) / 6))
     } else {
       max(1L, floor(ncol(x_train) / 3))
     }
@@ -500,6 +521,45 @@ am_fit_predict <- function(x_train, x_test, y_train, method, parameters, seed = 
     predictions <- stats::predict(fit, data = as.data.frame(x_test))$predictions
     return(list(predicted = as.character(predictions),
                 number_components = ncol(x_train)))
+  }
+
+  if (method == "PCA-LDA") {
+    # Fit PCA only on training mice and cap its rank at the pooled within-class degrees of freedom.
+    pca_fit <- stats::prcomp(x_train, center = FALSE, scale. = FALSE)
+    variance <- pca_fit$sdev^2 / sum(pca_fit$sdev^2)
+    requested_components <- which(cumsum(variance) >= parameters$retained_variance)[1]
+    if (!is.finite(requested_components)) requested_components <- length(variance)
+    within_df <- nrow(x_train) - nlevels(y_train)
+    if (within_df <= 1L) {
+      stop("PCA-LDA requires more than one pooled within-class degree of freedom.")
+    }
+    # Keep one residual degree of freedom beyond the retained rank to avoid a saturated within-class covariance.
+    maximum_components <- within_df - 1L
+    number_components <- min(requested_components, maximum_components, ncol(pca_fit$x))
+    if (number_components < 1L) stop("PCA-LDA has no estimable discriminant components.")
+    class_priors <- rep(1 / nlevels(y_train), nlevels(y_train))
+    names(class_priors) <- levels(y_train)
+    train_scores <- pca_fit$x[, seq_len(number_components), drop = FALSE]
+    test_scores <- stats::predict(pca_fit, newdata = x_test)[,
+      seq_len(number_components), drop = FALSE]
+    fit <- MASS::lda(x = train_scores, grouping = y_train, prior = class_priors)
+    predicted <- stats::predict(fit, newdata = test_scores)$class
+    return(list(predicted = as.character(predicted),
+                number_components = number_components,
+                variance_retained = sum(variance[seq_len(number_components)])))
+  }
+
+  if (method == "Shrinkage-LDA") {
+    # Friedman RDA with lambda fixed at one gives a common covariance; positive gamma shrinks it towards a spherical target.
+    fit <- klaR::rda(
+      x = as.data.frame(x_train), grouping = y_train, prior = 1,
+      gamma = parameters$gamma, lambda = 1,
+      crossval = FALSE, estimate.error = FALSE, output = FALSE
+    )
+    predicted <- stats::predict(fit, newdata = as.data.frame(x_test))$class
+    return(list(predicted = as.character(predicted),
+                number_components = ncol(x_train),
+                shrinkage_gamma = parameters$gamma))
   }
 
   if (method == "RegularisedLogistic") {
@@ -580,7 +640,8 @@ am_fit_predict <- function(x_train, x_test, y_train, method, parameters, seed = 
 am_run_nested_group_cv <- function(x, metadata, target_name,
                                    missing_strategy = c("retain", "remove_sparse"),
                                    representation = c("raw", "pca90"),
-                                   method = c("SVM", "RandomForest", "RegularisedLogistic", "kNN"),
+                                   method = c("SVM", "RandomForest", "RegularisedLogistic", "kNN",
+                                              "PCA-LDA", "Shrinkage-LDA"),
                                    repeats = 5L, outer_folds = 5L, inner_folds = 3L,
                                    seed = 20261117L, verbose = TRUE,
                                    stratify_name = target_name) {
@@ -721,7 +782,9 @@ am_run_nested_group_cv <- function(x, metadata, target_name,
         MouseID = metadata$MouseID[test_index],
         observed = as.character(target[test_index]),
         predicted = fitted$predicted,
-        components = fitted$prepared$number_components,
+        components = fitted$number_components,
+        variance_retained = if (is.null(fitted$variance_retained)) NA_real_ else
+          fitted$variance_retained,
         stringsAsFactors = FALSE
       )
       prediction_results[[result_index]] <- prediction_row
@@ -734,7 +797,9 @@ am_run_nested_group_cv <- function(x, metadata, target_name,
                                     unlist(selected_parameters), sep = "=", collapse = "; "),
         inner_macro_f1 = candidate_scores[best_candidate],
         inner_balanced_accuracy = candidate_balanced[best_candidate],
-        components = fitted$prepared$number_components,
+        components = fitted$number_components,
+        variance_retained = if (is.null(fitted$variance_retained)) NA_real_ else
+          fitted$variance_retained,
         stringsAsFactors = FALSE
       )
       if (verbose) {

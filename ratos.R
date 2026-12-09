@@ -873,7 +873,7 @@ cat("   The behaviour label records the experimental protocol, not whether a mou
 cat("2. Keep one mouse profile per observation and group all data by mouse in every validation fold.\n")
 cat("3. Compare fold-specific missing-data strategies, direct protein profiles, PCA, and repeated-reading interval profiles.\n")
 cat("4. Treat the 15 readings as within-mouse assay measurements without assigning dilution or replicate labels to numeric suffixes.\n")
-cat(sprintf("With %d proteins and %d mice, standard LDA/QDA covariance estimates may be singular; compare PCA and regularised classifiers instead.\n",
+cat(sprintf("With %d proteins and %d mice, full-space classical LDA/QDA covariance estimates may be singular; the classification scripts compare fold-wise PCA-LDA, covariance-shrinkage LDA, and regularised kernel, tree and logistic models.\n",
             length(protein_names), nrow(mouse_metadata)))
 cat("\nSaved exploratory figures in:", normalizePath(plot_output_dir, winslash = "/"), "\n")
 
